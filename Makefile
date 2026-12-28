@@ -21,10 +21,14 @@ A2_ENGINE_DIR = nam-a2-engine
 A2LITE_DIR    = $(A2_ENGINE_DIR)/engines/cortex-m7/a2lite
 NAMB_DIR      = $(A2_ENGINE_DIR)/namb
 
-CPP_SOURCES = t3k_pedal.cpp
+# MplsArtIndustrySeed, a Daisy Seed on the MA&I pcb board (pots, switches, LEDs), copied from
+# mplsartindustry/daisy (GPL-3, see the file headers).
+MPLSARTINDUSTRY_DIR = mplsartindustry
+
+CPP_SOURCES = t3k_pedal.cpp $(MPLSARTINDUSTRY_DIR)/mplsartindustry_seed.cpp
 C_SOURCES = $(A2LITE_DIR)/nam_a2lite.c $(NAMB_DIR)/namb_reader.c
 
-C_INCLUDES = -I. -I$(A2LITE_DIR) -I$(NAMB_DIR)
+C_INCLUDES = -I. -I$(A2LITE_DIR) -I$(NAMB_DIR) -I$(MPLSARTINDUSTRY_DIR)
 
 APP_TYPE = BOOT_QSPI
 CPP_STANDARD = -std=gnu++17
