@@ -17,6 +17,7 @@ import inspect
 import re
 import struct
 import sys
+import time
 import usb.core
 import usb.util
 import zlib
@@ -149,6 +150,7 @@ def clr_status():
 
 def get_status():
     """Get the status of the last operation."""
+    time.sleep(0.5)
     stat = __dev.ctrl_transfer(0xA1, __DFU_GETSTATUS, 0, __DFU_INTERFACE, 6, 20000)
 
     # firmware can provide an optional string for any error
