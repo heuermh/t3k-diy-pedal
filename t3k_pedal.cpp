@@ -43,10 +43,11 @@
 //   POT2 = TONE, a tilt across the 3-band EQ: CCW dark (bass up, treble down),
 //          center flat, CW bright (treble up, bass down); mid stays flat
 //   POT3 = OUTPUT volume
-//   One preset, the first in the bank: there is no preset selector
-//   Always fully wet: no bypass, the footswitch and toggle switch are unused
+//   SW1 = preset select: off preset 1, on preset 2 (if the bank has one);
+//         LED1 = lit while preset 2 is selected
+//   Always fully wet: no bypass, the footswitch is unused
 //   Noise gate disabled (kGateEnabled): there is no threshold pot
-//   LED2 = lit while a preset is loaded, blinks while clipping; LED1 is unused
+//   LED2 = lit while a preset is loaded, blinks while clipping
 
 #include "mplsartindustry_seed.h"
 #include "t3k_pedal.h"
@@ -162,8 +163,8 @@ static constexpr float kMaxInputGain = 2.0f;
 static constexpr float kToneBassDb   = 12.0f;
 static constexpr float kToneTrebleDb = 12.0f;
 
-// The only preset, the first in the bank: no rotary preset selector.
-static constexpr int kPreset = 0;
+// Currently loaded preset, 0 or 1, selected by SW1: off preset 1, on preset 2.
+static volatile int current_preset = 0;
 
 // Set from the audio callback when |sample| crosses the clip threshold;
 // consumed by the main loop to drive the status LED's clip blink.
@@ -684,6 +685,27 @@ static bool LoadPreset(uint32_t idx)
 
 // ── UI helpers ────────────────────────────────────────────────────────────
 
+static uint32_t GetBankNumPresets()
+{
+    const ModelBankHeader* bank
+        = reinterpret_cast<const ModelBankHeader*>(MODEL_BANK_ADDR);
+    if(bank->magic != MODEL_BANK_MAGIC || bank->version != MODEL_BANK_VERSION)
+        return 0;
+    return bank->num_presets;
+}
+
+// Preset selected by SW1: off preset 1 (index 0), on preset 2 (index 1).
+static int SelectedPreset()
+{
+    return hw.sw1.On() ? 1 : 0;
+}
+
+// LED1 is lit while preset 2 is loaded.
+static void UpdatePresetLed()
+{
+    hw.led1.Set(current_preset == 1);
+}
+
 // Answer the 'B' serial command: the bank directory as text, one preset per
 // line, between fixed begin/end markers so a reader can find it in a stream
 // that may also carry LOGGING output. Always available (StartLog is called
@@ -713,7 +735,7 @@ static void PrintBankDirectory()
         hw.PrintLine("version=%lu presets=%lu current=%d",
                      (unsigned long)bank->version,
                      (unsigned long)bank->num_presets,
-                     kPreset + 1);
+                     current_preset + 1);
         const PresetEntry* entries = reinterpret_cast<const PresetEntry*>(
             reinterpret_cast<const uint8_t*>(bank) + sizeof(ModelBankHeader));
         for(uint32_t i = 0; i < bank->num_presets && i < 16; i++) // 16: sanity cap
@@ -735,6 +757,17 @@ static void PrintBankDirectory()
         }
     }
     hw.PrintLine("T3K-BANK-END");
+}
+
+static void SwitchToPreset(int idx)
+{
+    model_loaded = false; // audio falls through to dry while we reload
+    System::Delay(3);     // let an in-flight callback finish with the engine
+    LOG("Switching to preset %d", idx + 1);
+    model_loaded = LoadPreset((uint32_t)idx);
+    LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
+    current_preset = idx;
+    UpdatePresetLed();
 }
 
 // ── IR convolution ────────────────────────────────────────────────────────
@@ -935,9 +968,23 @@ int main(void)
     hw.pot1.SetRange(0.0f, kMaxInputGain, Parameter::LINEAR);
     // pot2, TONE, and pot3, OUTPUT, keep the default range, 0.0 to 1.0
 
+    // Debounce SW1 for a few cycles so its initial reading, which picks the
+    // boot preset, isn't taken from uninitialized state. The audio callback
+    // debounces it from then on.
+    for(int i = 0; i < 10; i++)
+    {
+        hw.sw1.Debounce();
+        System::Delay(1);
+    }
+    int boot_preset = SelectedPreset();
+    if((uint32_t)boot_preset >= GetBankNumPresets())
+        boot_preset = 0;
+    current_preset = boot_preset;
+
     LOG("Loading preset from bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
-    model_loaded = LoadPreset((uint32_t)kPreset);
+    model_loaded = LoadPreset((uint32_t)current_preset);
     LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
+    UpdatePresetLed();
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT = 0;
@@ -1029,6 +1076,13 @@ int main(void)
             last_tone = tone;
         }
 
+        // SW1 preset select: switch only to a preset that exists in the bank,
+        // so with a one-preset bank SW1 does nothing and LED1 stays off.
+        int selected_preset = SelectedPreset();
+        if(selected_preset != current_preset
+           && (uint32_t)selected_preset < GetBankNumPresets())
+            SwitchToPreset(selected_preset);
+
         uint32_t now = System::GetNow();
 
         // LED2: blink while clipping, otherwise lit while a preset is loaded.
@@ -1062,7 +1116,7 @@ int main(void)
                 100.0f * (float)cb_max_cycles / kBlockBudgetCycles,
                 (unsigned long)cb_overruns,
                 model_loaded ? "ACTIVE" : "NO PRESET",
-                kPreset + 1);
+                current_preset + 1);
             if(!model_loaded)
                 LOG("  preset: %s", preset_status);
             LOG("  pots input=%.3f tone=%.3f output=%.3f", gain, tone, volume);
