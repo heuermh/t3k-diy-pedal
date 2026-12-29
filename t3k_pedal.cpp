@@ -52,6 +52,7 @@
 #include "t3k_pedal.h"
 #include "eq3band.h"
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 extern "C"
@@ -74,6 +75,18 @@ using namespace t3k_pedal;
     {                 \
     } while(0)
 #endif
+
+// Why the preset failed to load, repeated in the once-per-second LOGGING
+// status line: libDaisy's logger drops output until the host has read some,
+// so the boot log can lose the lines that explain a failure.
+static char preset_status[96] = "not loaded";
+
+#define PRESET_FAIL(fmt, ...)                                                   \
+    do                                                                          \
+    {                                                                           \
+        snprintf(preset_status, sizeof(preset_status), fmt, ##__VA_ARGS__);     \
+        LOG("  " fmt, ##__VA_ARGS__);                                           \
+    } while(0)
 
 // ── Preset bank ───────────────────────────────────────────────────────────
 //
@@ -521,7 +534,7 @@ static bool LoadCapture(int slot, const uint8_t* data, uint32_t size)
         st = namb_check_a2lite(&m);
     if(st != NAMB_OK)
     {
-        LOG("  namb: %s (not an A2-Lite .namb?)", namb_status_str(st));
+        PRESET_FAIL("NAM %d namb: %s (not an A2-Lite .namb?)", slot + 1, namb_status_str(st));
         return false;
     }
     LOG("  weights: count=%lu  channels=%u  layers=%u",
@@ -531,7 +544,7 @@ static bool LoadCapture(int slot, const uint8_t* data, uint32_t size)
 
     if(nam_a2lite_load_weights(&nam_weights[slot], m.weights, (int)m.weight_count) != 0)
     {
-        LOG("  nam_a2lite_load_weights failed (weight count mismatch)");
+        PRESET_FAIL("NAM %d nam_a2lite_load_weights failed (weight count mismatch)", slot + 1);
         return false;
     }
     nam_a2lite_init(&nam_inst[slot], &nam_weights[slot], &nam_state[slot]);
@@ -566,7 +579,7 @@ static bool LoadIr(uint32_t ir_offset, uint32_t ir_num_samples)
 
     if(!conv_ready || !conv.SetIR(ir_src, taps))
     {
-        LOG("  IR: rejected (convolver not ready, or non-finite samples)");
+        PRESET_FAIL("IR: rejected (convolver not ready, or non-finite samples)");
         return false;
     }
     g_ir_gain = IrGain(ir_src, taps, hw.AudioSampleRate());
@@ -583,21 +596,21 @@ static bool LoadPreset(uint32_t idx)
 
     if(bank->magic != MODEL_BANK_MAGIC)
     {
-        LOG("  no preset bank at 0x%08lX (magic=0x%08lX)",
+        PRESET_FAIL("no preset bank at 0x%08lX (magic=0x%08lX)",
             (unsigned long)MODEL_BANK_ADDR,
             (unsigned long)bank->magic);
         return false;
     }
     if(bank->version != MODEL_BANK_VERSION)
     {
-        LOG("  bank version %lu, firmware needs %lu: reflash the presets",
+        PRESET_FAIL("bank version %lu, firmware needs %lu: reflash the presets",
             (unsigned long)bank->version,
             (unsigned long)MODEL_BANK_VERSION);
         return false;
     }
     if(bank->num_presets == 0)
     {
-        LOG("  preset bank is empty");
+        PRESET_FAIL("preset bank is empty");
         return false;
     }
 
@@ -623,7 +636,7 @@ static bool LoadPreset(uint32_t idx)
     // "no model": the caller leaves model_loaded=false and audio passes through.
     if(e.nam_size == 0)
     {
-        LOG("  preset is empty (no model assigned)");
+        PRESET_FAIL("preset is empty (no model assigned)");
         return false;
     }
 
@@ -665,6 +678,7 @@ static bool LoadPreset(uint32_t idx)
     if(nam2_loaded)
         nam_a2lite_prewarm(&nam_inst[1]);
     LOG("  preset ready (%lu ms)", (unsigned long)(System::GetNow() - t0));
+    snprintf(preset_status, sizeof(preset_status), "loaded");
     return true;
 }
 
@@ -1049,6 +1063,8 @@ int main(void)
                 (unsigned long)cb_overruns,
                 model_loaded ? "ACTIVE" : "NO PRESET",
                 kPreset + 1);
+            if(!model_loaded)
+                LOG("  preset: %s", preset_status);
             LOG("  pots input=%.3f tone=%.3f output=%.3f", gain, tone, volume);
             if(g_ir_loaded)
             {
