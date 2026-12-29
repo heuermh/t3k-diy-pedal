@@ -39,15 +39,17 @@
 // hit somewhat harder or softer than their creator intended.
 //
 // MA&I board controls:
-//   POT1 = INPUT gain, 0 to 2x
-//   POT2 = TONE, a tilt across the 3-band EQ: CCW dark (bass up, treble down),
+//   POT1 = input gain, 0 to 2x
+//   POT2 = tilt across 3-band EQ: CCW dark (bass up, treble down),
 //          center flat, CW bright (treble up, bass down); mid stays flat
-//   POT3 = OUTPUT volume
-//   SW1 = preset select: off preset 1, on preset 2 (if the bank has one);
-//         LED1 = lit while preset 2 is selected
+//   POT3 = output volume
+//   SW1  = preset select: off preset 1, on preset 2 (if the bank has one)
+//   LED1 = lit while preset 2 is selected
+//   LED2 = lit while a preset is loaded, blinks while clipping
+//
 //   Always fully wet: no bypass, the footswitch is unused
 //   Noise gate disabled (kGateEnabled): there is no threshold pot
-//   LED2 = lit while a preset is loaded, blinks while clipping
+//
 
 #include "mplsartindustry_seed.h"
 #include "t3k_pedal.h"
@@ -77,9 +79,9 @@ using namespace t3k_pedal;
     } while(0)
 #endif
 
-// Why the preset failed to load, repeated in the once-per-second LOGGING
-// status line: libDaisy's logger drops output until the host has read some,
-// so the boot log can lose the lines that explain a failure.
+// Preset load status, repeated in the once-per-second LOGGING status line;
+// libDaisy's logger drops output until the host has read some, so the boot log
+// can lose the lines that explain a failure
 static char preset_status[96] = "not loaded";
 
 #define PRESET_FAIL(fmt, ...)                                                   \

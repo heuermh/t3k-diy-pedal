@@ -21,7 +21,7 @@ A2_ENGINE_DIR = nam-a2-engine
 A2LITE_DIR    = $(A2_ENGINE_DIR)/engines/cortex-m7/a2lite
 NAMB_DIR      = $(A2_ENGINE_DIR)/namb
 
-# MplsArtIndustrySeed, a Daisy Seed on the MA&I pcb board (pots, switches, LEDs), copied from
+# Daisy Seed on the MA&I pcb board (pots, switches, LEDs), copied from
 # mplsartindustry/daisy (GPL-3, see the file headers).
 MPLSARTINDUSTRY_DIR = mplsartindustry
 
