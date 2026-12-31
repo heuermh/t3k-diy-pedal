@@ -1,7 +1,7 @@
 // t3k_pedal — Neural Amp Modeler firmware for the TONE3000 × Daisy DIY Pedal
 // (T3K Pedal: a Daisy Seed on the nam-pedal-diy board), adapted here to the
-// Electrosmith patch.Init() Eurorack module: a Daisy Patch SM (libDaisy's
-// DaisyPatchSM) with four pots, four CV inputs, a momentary button, a toggle
+// Electrosmith patch.Init() Eurorack module: Daisy Patch SM (libDaisy's
+// DaisyPatchSM) with four pots, four CV inputs, momentary button, toggle
 // switch, two gate inputs and one LED.
 //
 // Inference uses the A2-Lite Cortex-M7 engine from tone-3000/nam-a2-engine
@@ -40,21 +40,14 @@
 //
 // patch.Init() controls, each pot plus its CV input (+/-5 V spans the whole
 // range), clamped to the pot's range:
-//   POT1 + CV5 = INPUT gain, 0 to 2x
-//   POT2 + CV6 = TONE, a tilt across the 3-band EQ: CCW dark (bass up,
-//                treble down), center flat, CW bright (treble up, bass down);
-//                mid stays flat
+//   POT1 + CV5 = input gain, 0 to 2x
+//   POT2 + CV6 = tilt across the 3-band EQ: CCW dark (bass up, treble down),
+//                center flat, CW bright (treble up, bass down); mid stays flat
 //   POT3 + CV7 = noise gate threshold, -80 to -30 dBFS, fully CCW = off
-//   POT4 + CV8 = OUTPUT volume
-//   B7         = next preset, cycling through the installed presets among
-//                the bank's first four
-//   B8         = bypass while pressed (b8.Pressed()), as the T3K Pedal's
-//                footswitch: the dry input at the OUTPUT volume
-//   LED        = lit while active (a preset loaded, not bypassed), blinks
-//                while clipping
-//
-//   Mono: the left input feeds the chain, and both outputs carry the result.
-//   The gate inputs are unused.
+//   POT4 + CV8 = output volume
+//   B7         = next preset, cycle through installed presets
+//   B8         = toggle active/bypass
+//   LED        = lit while a preset is loaded and active, blinks while clipping
 //
 
 #include "daisy_patch_sm.h"
@@ -160,34 +153,26 @@ static_assert(sizeof(PresetEntry) == 64, "PresetEntry must be 64 bytes");
 
 // ── Hardware objects ──────────────────────────────────────────────────────
 
-// DaisyPatchSM::Init sets up the ADC for the pots and CV inputs, and the DAC
-// for CV_OUT_2, which drives the LED. ProcessAllControls, called at the start
-// of the audio callback, filters the pots and CV inputs.
 static DaisyPatchSM hw;
 
-// B7, momentary button: next preset. B8, toggle switch: bypass. Both are
-// debounced in the audio callback.
 static Switch b7;
 static Switch b8;
 
 // The USB receive callback is global in libDaisy: any UsbHandle registers it.
 static UsbHandle usb;
 
-// INPUT range: 0 to 2x, as the T3K Pedal's INPUT_GAIN knob.
+// INPUT range: 0 to 2x.
 static constexpr float kMaxInputGain = 2.0f;
 
 // TONE tilt: bass and treble shelf gains at the ends of the travel, in dB.
 static constexpr float kToneBassDb   = 12.0f;
 static constexpr float kToneTrebleDb = 12.0f;
 
-// B7 cycles through the installed presets among the bank's first four, as the
-// T3K Pedal's four-position rotary switch.
+// B7 cycles through the installed presets.
 static constexpr uint32_t kMaxPresets = 4;
 
 // Currently loaded preset, 0 to 3, selected by B7.
 static volatile int current_preset = 0;
-
-// Set from the audio callback on a B7 press; consumed by the main loop.
 static volatile bool next_preset_requested = false;
 
 // LED on CV_OUT_2, in volts.
@@ -717,7 +702,7 @@ static uint32_t GetBankNumPresets()
     return bank->num_presets;
 }
 
-// Presets B7 can select: the bank's first four.
+// Presets B7 can select from.
 static uint32_t SelectablePresets()
 {
     uint32_t n = GetBankNumPresets();
@@ -735,7 +720,7 @@ static bool PresetInstalled(uint32_t idx)
     return entries[idx].nam_size != 0;
 }
 
-// The first installed preset; 0 if there is none, so the load reports why.
+// The first installed preset; 0 if there is none.
 static int FirstInstalledPreset()
 {
     const uint32_t n = SelectablePresets();
@@ -745,9 +730,8 @@ static int FirstInstalledPreset()
     return 0;
 }
 
-// The next installed preset after the current one, cycling through the
-// bank's first four; the current preset if it is the only one installed, -1
-// if none is.
+// The next installed preset after the current one; the current preset if it
+// is the only one installed, -1 if none are.
 static int NextPreset()
 {
     const uint32_t n = SelectablePresets();
@@ -922,8 +906,7 @@ static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
     cb_count++;
     size_t num_frames = size / 2;
 
-    // filter the pots and CV inputs once per callback; the main loop reads
-    // their values
+    // filter the pots and CV inputs once per callback
     hw.ProcessAllControls();
     b7.Debounce();
     if(b7.RisingEdge())
@@ -1125,7 +1108,6 @@ int main(void)
         }
 
         // Pots and CV inputs are filtered in the audio callback
-        // (ProcessAllControls).
         gain   = kMaxInputGain * PotPlusCv(CV_1, CV_5);
         volume = PotPlusCv(CV_4, CV_8);
 
@@ -1155,8 +1137,7 @@ int main(void)
             last_tone = tone;
         }
 
-        // B7: next installed preset, cycling through the bank's first four;
-        // with one installed preset there is nothing to switch to.
+        // B7: next installed preset
         if(next_preset_requested)
         {
             next_preset_requested = false;
@@ -1167,8 +1148,7 @@ int main(void)
 
         uint32_t now = System::GetNow();
 
-        // LED: blink while clipping, otherwise lit while active: a preset
-        // loaded and not bypassed.
+        // LED: blink while clipping, otherwise lit while active
         if(clip_detected)
         {
             clip_detected    = false;
