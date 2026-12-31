@@ -1,5 +1,8 @@
 // t3k_pedal — Neural Amp Modeler firmware for the TONE3000 × Daisy DIY Pedal
-// (T3K Pedal: a Daisy Seed on the nam-pedal-diy board).
+// (T3K Pedal: a Daisy Seed on the nam-pedal-diy board), adapted here to the
+// Electrosmith patch.Init() Eurorack module: a Daisy Patch SM (libDaisy's
+// DaisyPatchSM) with four pots, four CV inputs, a momentary button, a toggle
+// switch, two gate inputs and one LED.
 //
 // Inference uses the A2-Lite Cortex-M7 engine from tone-3000/nam-a2-engine
 // (git submodule at nam-a2-engine/): dependency-free C with Thumb-2/FPv5
@@ -15,11 +18,11 @@
 // Signal chain (gain staging mirrors the TONE3000 plugin, with the pedal's
 // known analog levels standing in for the plugin's calibration setting):
 //
-//   input -> noise gate -> INPUT knob
+//   input -> noise gate -> INPUT
 //     -> [input calibration]  NAM 1  [calibrated hand-off | loudness normalize]
 //     -> ( [input calibration]  NAM 2  [loudness normalize]
 //        | cab IR, normalized to unity in-band gain )
-//     -> 3-band EQ -> OUTPUT knob
+//     -> 3-band EQ, set by TONE -> OUTPUT
 //
 //   input calibration   gain = kInputLevelDbu - capture input_level_dbu, so
 //                       a capture with calibration data is hit at the level
@@ -31,19 +34,30 @@
 //   loudness normalize  the last NAM block always: capture loudness ->
 //                       -18 dB target (unity without data).
 //
-// T3K Pedal controls:
-//   INPUT_GAIN, OUTPUT_VOLUME, BASS, MID, TREBLE, NOISE_GATE_THRESHOLD knobs
-//   FOOTSWITCH = bypass toggle
-//   Noise gate is always active; its threshold is set entirely by the
-//   NOISE_GATE_THRESHOLD knob (fully CCW = off).
-//   ROTARY_1..4 = preset select (rotary switch, one position grounded at a time)
-//   LED_STATUS = lit when active, off when bypassed, blinks while clipping
-//   LED_PRESET_1..4 = lit for the currently selected preset
+// kInputLevelDbu (t3k_pedal.h) is derived from the T3K Pedal's analog input
+// path; the patch.Init()'s Eurorack-level input differs, so captures with
+// calibration data are hit harder or softer than their creator intended.
+//
+// patch.Init() controls, each pot plus its CV input (+/-5 V spans the whole
+// range), clamped to the pot's range:
+//   POT1 + CV5 = INPUT gain, 0 to 2x
+//   POT2 + CV6 = TONE, a tilt across the 3-band EQ: CCW dark (bass up,
+//                treble down), center flat, CW bright (treble up, bass down);
+//                mid stays flat
+//   POT3 + CV7 = noise gate threshold, -80 to -30 dBFS, fully CCW = off
+//   POT4 + CV8 = OUTPUT volume
+//   B7         = next preset, cycling through the bank's first four
+//   LED        = lit while a preset is loaded, blinks while clipping
+//
+//   Mono: the left input feeds the chain, and both outputs carry the result.
+//   Always fully wet: no bypass. B8 and the gate inputs are unused.
+//
 
-#include "daisy_seed.h"
+#include "daisy_patch_sm.h"
 #include "t3k_pedal.h"
 #include "eq3band.h"
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 extern "C"
@@ -56,6 +70,7 @@ extern "C"
 #include "daisyconvol_daisy/seed.h"
 
 using namespace daisy;
+using namespace daisy::patch_sm;
 using namespace t3k_pedal;
 
 #ifdef LOGGING
@@ -66,6 +81,18 @@ using namespace t3k_pedal;
     {                 \
     } while(0)
 #endif
+
+// Preset load status, repeated in the once-per-second LOGGING status line;
+// libDaisy's logger drops output until the host has read some, so the boot log
+// can lose the lines that explain a failure
+static char preset_status[96] = "not loaded";
+
+#define PRESET_FAIL(fmt, ...)                                                   \
+    do                                                                          \
+    {                                                                           \
+        snprintf(preset_status, sizeof(preset_status), fmt, ##__VA_ARGS__);     \
+        LOG("  " fmt, ##__VA_ARGS__);                                           \
+    } while(0)
 
 // ── Preset bank ───────────────────────────────────────────────────────────
 //
@@ -129,20 +156,36 @@ static_assert(sizeof(PresetEntry) == 64, "PresetEntry must be 64 bytes");
 
 // ── Hardware objects ──────────────────────────────────────────────────────
 
-static DaisySeed hw;
+// DaisyPatchSM::Init sets up the ADC for the pots and CV inputs, and the DAC
+// for CV_OUT_2, which drives the LED. ProcessAllControls, called at the start
+// of the audio callback, filters the pots and CV inputs.
+static DaisyPatchSM hw;
 
-// Order must match T3kPedal::Knob (INPUT_GAIN, OUTPUT_VOLUME, BASS, MID,
-// TREBLE, NOISE_GATE_THRESHOLD) — each entry must be an ADC-capable Seed
-// pin (seed::A0..A11). The PCB wires the pots to ADC_0..ADC_5 in that order.
-static constexpr Pin kKnobPins[6]
-    = {seed::A0, seed::A1, seed::A2, seed::A3, seed::A4, seed::A5};
-static Switch footswitch;
-static Switch rotary1, rotary2, rotary3, rotary4;
-static GPIO   led_status;
-static GPIO   led_preset[4];
+// B7, momentary button: next preset. Debounced in the audio callback.
+static Switch b7;
 
-// Currently loaded preset (0-3), driven by the rotary switch position.
+// The USB receive callback is global in libDaisy: any UsbHandle registers it.
+static UsbHandle usb;
+
+// INPUT range: 0 to 2x, as the T3K Pedal's INPUT_GAIN knob.
+static constexpr float kMaxInputGain = 2.0f;
+
+// TONE tilt: bass and treble shelf gains at the ends of the travel, in dB.
+static constexpr float kToneBassDb   = 12.0f;
+static constexpr float kToneTrebleDb = 12.0f;
+
+// B7 cycles through the bank's first four presets, as the T3K Pedal's
+// four-position rotary switch.
+static constexpr uint32_t kMaxPresets = 4;
+
+// Currently loaded preset, 0 to 3, selected by B7.
 static volatile int current_preset = 0;
+
+// Set from the audio callback on a B7 press; consumed by the main loop.
+static volatile bool next_preset_requested = false;
+
+// LED on CV_OUT_2, in volts.
+static constexpr float kLedOnVolts = 5.0f;
 
 // Set from the audio callback when |sample| crosses the clip threshold;
 // consumed by the main loop to drive the status LED's clip blink.
@@ -154,7 +197,7 @@ static NAM_DTCM Eq3Band eq;
 // USB serial commands, one byte each. Flags are set by the receive callback
 // and acted on in the main loop, outside the ISR context.
 //   'D'  reset into the Daisy bootloader (DFU) — used by the app and
-//        `make program-dfu PORT=` / `pack_models.py --port` before flashing
+//        `make auto-dfu` / `pack_models.py --port` before flashing
 //   'B'  print the preset bank directory (see PrintBankDirectory) — used by
 //        the app's "Sync from pedal"
 static volatile bool dfu_requested  = false;
@@ -174,9 +217,8 @@ static void OnUsbReceive(uint8_t* buf, uint32_t* len)
     }
 }
 
-static volatile float gain          = 1.0f;
-static volatile float volume        = 1.0f;
-static volatile bool  effect_active = true;
+static volatile float gain   = 1.0f;
+static volatile float volume = 1.0f;
 
 // A2-Lite engine memory for the two NAM blocks, placed as the engine's README
 // recommends: captures and instances (head buffer, scratch, layer
@@ -237,8 +279,8 @@ static volatile float g_ir_gain   = 1.0f;  // gain staging, see IrGain
 //
 // Power-domain envelope follower with hold-time state machine, matching the
 // plugin's Trigger/Gain design but without per-sample log10/pow:
-//   - Threshold pre-converted to power in the control loop from the
-//     NOISE_GATE_THRESHOLD knob; fully CCW sets threshold to 0 (off).
+//   - Threshold pre-converted to power in the control loop from POT3 +
+//     CV7; fully CCW sets threshold to 0 (off).
 //   - Gate gain tracked in linear space; no dB conversion per sample.
 //   - Operates on the raw input (before the gain knob) so the threshold is
 //     gain-independent.
@@ -509,7 +551,7 @@ static bool LoadCapture(int slot, const uint8_t* data, uint32_t size)
         st = namb_check_a2lite(&m);
     if(st != NAMB_OK)
     {
-        LOG("  namb: %s (not an A2-Lite .namb?)", namb_status_str(st));
+        PRESET_FAIL("NAM %d namb: %s (not an A2-Lite .namb?)", slot + 1, namb_status_str(st));
         return false;
     }
     LOG("  weights: count=%lu  channels=%u  layers=%u",
@@ -519,7 +561,7 @@ static bool LoadCapture(int slot, const uint8_t* data, uint32_t size)
 
     if(nam_a2lite_load_weights(&nam_weights[slot], m.weights, (int)m.weight_count) != 0)
     {
-        LOG("  nam_a2lite_load_weights failed (weight count mismatch)");
+        PRESET_FAIL("NAM %d nam_a2lite_load_weights failed (weight count mismatch)", slot + 1);
         return false;
     }
     nam_a2lite_init(&nam_inst[slot], &nam_weights[slot], &nam_state[slot]);
@@ -554,7 +596,7 @@ static bool LoadIr(uint32_t ir_offset, uint32_t ir_num_samples)
 
     if(!conv_ready || !conv.SetIR(ir_src, taps))
     {
-        LOG("  IR: rejected (convolver not ready, or non-finite samples)");
+        PRESET_FAIL("IR: rejected (convolver not ready, or non-finite samples)");
         return false;
     }
     g_ir_gain = IrGain(ir_src, taps, hw.AudioSampleRate());
@@ -571,21 +613,21 @@ static bool LoadPreset(uint32_t idx)
 
     if(bank->magic != MODEL_BANK_MAGIC)
     {
-        LOG("  no preset bank at 0x%08lX (magic=0x%08lX)",
+        PRESET_FAIL("no preset bank at 0x%08lX (magic=0x%08lX)",
             (unsigned long)MODEL_BANK_ADDR,
             (unsigned long)bank->magic);
         return false;
     }
     if(bank->version != MODEL_BANK_VERSION)
     {
-        LOG("  bank version %lu, firmware needs %lu: reflash the presets",
+        PRESET_FAIL("bank version %lu, firmware needs %lu: reflash the presets",
             (unsigned long)bank->version,
             (unsigned long)MODEL_BANK_VERSION);
         return false;
     }
     if(bank->num_presets == 0)
     {
-        LOG("  preset bank is empty");
+        PRESET_FAIL("preset bank is empty");
         return false;
     }
 
@@ -611,7 +653,7 @@ static bool LoadPreset(uint32_t idx)
     // "no model": the caller leaves model_loaded=false and audio passes through.
     if(e.nam_size == 0)
     {
-        LOG("  preset is empty (no model assigned)");
+        PRESET_FAIL("preset is empty (no model assigned)");
         return false;
     }
 
@@ -653,21 +695,11 @@ static bool LoadPreset(uint32_t idx)
     if(nam2_loaded)
         nam_a2lite_prewarm(&nam_inst[1]);
     LOG("  preset ready (%lu ms)", (unsigned long)(System::GetNow() - t0));
+    snprintf(preset_status, sizeof(preset_status), "loaded");
     return true;
 }
 
 // ── UI helpers ────────────────────────────────────────────────────────────
-
-static void ToggleBypass()
-{
-    effect_active = !effect_active;
-}
-
-static void UpdatePresetLeds(int preset)
-{
-    for(int i = 0; i < 4; i++)
-        led_preset[i].Write(i == preset);
-}
 
 static uint32_t GetBankNumPresets()
 {
@@ -676,6 +708,34 @@ static uint32_t GetBankNumPresets()
     if(bank->magic != MODEL_BANK_MAGIC || bank->version != MODEL_BANK_VERSION)
         return 0;
     return bank->num_presets;
+}
+
+// The preset after the current one, cycling through the bank's first four;
+// -1 if the bank has no presets.
+static int NextPreset()
+{
+    uint32_t n = GetBankNumPresets();
+    if(n > kMaxPresets)
+        n = kMaxPresets;
+    if(n == 0)
+        return -1;
+    return (int)(((uint32_t)current_preset + 1) % n);
+}
+
+static inline float Clamp01(float x)
+{
+    return fmaxf(0.0f, fminf(1.0f, x));
+}
+
+// A pot plus its CV input, clamped to the pot's 0 to 1 range.
+static inline float PotPlusCv(int pot, int cv)
+{
+    return Clamp01(hw.GetAdcValue(pot) + hw.GetAdcValue(cv));
+}
+
+static inline void SetLed(bool on)
+{
+    hw.WriteCvOut(CV_OUT_2, on ? kLedOnVolts : 0.0f);
 }
 
 // Answer the 'B' serial command: the bank directory as text, one preset per
@@ -733,36 +793,13 @@ static void PrintBankDirectory()
 
 static void SwitchToPreset(int idx)
 {
-    model_loaded = false; // audio falls through to bypass while we reload
+    model_loaded = false; // audio falls through to dry while we reload
     System::Delay(3);     // let an in-flight callback finish with the engine
     LOG("Switching to preset %d", idx + 1);
     model_loaded = LoadPreset((uint32_t)idx);
     LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
     current_preset = idx;
-    UpdatePresetLeds(current_preset);
 }
-
-// Reads the 4 rotary switch position pins. Exactly one should read
-// "pressed" (grounded) at a time; returns -1 if none or more than one
-// read pressed (mid-rotation, or a wiring fault) so callers can ignore
-// the ambiguous reading and keep the last known preset.
-static int ReadRotaryPreset()
-{
-    bool pressed[4]
-        = {rotary1.Pressed(), rotary2.Pressed(), rotary3.Pressed(), rotary4.Pressed()};
-    int selected = -1;
-    int count    = 0;
-    for(int i = 0; i < 4; i++)
-    {
-        if(pressed[i])
-        {
-            selected = i;
-            count++;
-        }
-    }
-    return (count == 1) ? selected : -1;
-}
-
 
 // ── IR convolution ────────────────────────────────────────────────────────
 //
@@ -780,7 +817,7 @@ static void IrProcess(const float* src, float* dst, uint32_t block_size)
 
 // ── Signal chain ──────────────────────────────────────────────────────────
 
-// Run the loaded preset on mono_in (gated, INPUT-knob-scaled input) and
+// Run the loaded preset on mono_in (INPUT-pot-scaled input) and
 // return the buffer holding the result (mono_out or mono_in).  The two
 // buffers are ping-ponged so no block is ever copied:
 //   NAM 1:  mono_in  → mono_out
@@ -847,7 +884,15 @@ static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
     cb_count++;
     size_t num_frames = size / 2;
 
-    if(model_loaded && effect_active)
+    // filter the pots and CV inputs once per callback; the main loop reads
+    // their values
+    hw.ProcessAllControls();
+    b7.Debounce();
+    if(b7.RisingEdge())
+        next_preset_requested = true;
+
+    // always fully wet once a preset is loaded: there is no bypass
+    if(model_loaded)
     {
         for(size_t i = 0; i < num_frames; i++)
         {
@@ -915,9 +960,9 @@ __attribute__((section(".preinit_array"), used)) static void (*const
 
 int main(void)
 {
-    // Boost = 480 MHz (libDaisy's default is 400 MHz). Two chained A2-Lite
+    // DaisyPatchSM::Init always boosts to 480 MHz. Two chained A2-Lite
     // captures need it: they take ~83% of the block at 480 MHz.
-    hw.Init(true);
+    hw.Init();
 
     // FPDSCR sets the default FPSCR for all new FPU contexts (including ISRs).
     uint32_t fpscr = __get_FPSCR();
@@ -929,13 +974,15 @@ int main(void)
 
     // Always init USB CDC so the DFU serial command works regardless of LOGGING.
     hw.StartLog(false);
-    hw.usb_handle.SetReceiveCallback(OnUsbReceive, UsbHandle::FS_INTERNAL);
+    usb.SetReceiveCallback(OnUsbReceive, UsbHandle::FS_INTERNAL);
 #ifdef LOGGING
     System::Delay(2000);
-    LOG("T3K Pedal (A2-Lite engine): booting at %lu MHz",
+    LOG("T3K Pedal (A2-Lite engine) on patch.Init(): booting at %lu MHz",
         (unsigned long)(System::GetSysClkFreq() / 1000000));
 #endif
 
+    // The captures and the block budget assume 48 kHz, 48-frame blocks.
+    hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
     hw.SetAudioBlockSize(kMaxBlockSize);
 
     // Cabinet convolver: lays out (and zeroes) its arenas and FFT plans, then
@@ -954,57 +1001,14 @@ int main(void)
     eq.Init(hw.AudioSampleRate());
     gate.Init(hw.AudioSampleRate());
 
-    AdcChannelConfig adc_cfg[6];
-    for(size_t i = 0; i < 6; i++)
-        adc_cfg[i].InitSingle(kKnobPins[i]);
-    hw.adc.Init(adc_cfg, 6);
+    // B7, momentary button, next preset
+    b7.Init(DaisyPatchSM::B7);
 
-    footswitch.Init(hw.GetPin(T3kPedal::FOOTSWITCH));
-    rotary1.Init(hw.GetPin(T3kPedal::ROTARY_1),
-                 0.f,
-                 Switch::TYPE_TOGGLE,
-                 Switch::POLARITY_INVERTED,
-                 GPIO::Pull::PULLUP);
-    rotary2.Init(hw.GetPin(T3kPedal::ROTARY_2),
-                 0.f,
-                 Switch::TYPE_TOGGLE,
-                 Switch::POLARITY_INVERTED,
-                 GPIO::Pull::PULLUP);
-    rotary3.Init(hw.GetPin(T3kPedal::ROTARY_3),
-                 0.f,
-                 Switch::TYPE_TOGGLE,
-                 Switch::POLARITY_INVERTED,
-                 GPIO::Pull::PULLUP);
-    rotary4.Init(hw.GetPin(T3kPedal::ROTARY_4),
-                 0.f,
-                 Switch::TYPE_TOGGLE,
-                 Switch::POLARITY_INVERTED,
-                 GPIO::Pull::PULLUP);
-    led_status.Init(hw.GetPin(T3kPedal::LED_STATUS), GPIO::Mode::OUTPUT);
-    led_preset[0].Init(hw.GetPin(T3kPedal::LED_PRESET_1), GPIO::Mode::OUTPUT);
-    led_preset[1].Init(hw.GetPin(T3kPedal::LED_PRESET_2), GPIO::Mode::OUTPUT);
-    led_preset[2].Init(hw.GetPin(T3kPedal::LED_PRESET_3), GPIO::Mode::OUTPUT);
-    led_preset[3].Init(hw.GetPin(T3kPedal::LED_PRESET_4), GPIO::Mode::OUTPUT);
-
-    // Debounce the rotary switch for a few cycles so its initial reading
-    // (used to pick the boot preset) isn't taken from uninitialized state.
-    for(int i = 0; i < 10; i++)
-    {
-        rotary1.Debounce();
-        rotary2.Debounce();
-        rotary3.Debounce();
-        rotary4.Debounce();
-        System::Delay(1);
-    }
-    int boot_preset = ReadRotaryPreset();
-    if(boot_preset < 0)
-        boot_preset = 0;
-    current_preset = boot_preset;
-
+    // Boot on preset 1; B7 steps through the others.
+    current_preset = 0;
     LOG("Loading preset from bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
     model_loaded = LoadPreset((uint32_t)current_preset);
     LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
-    UpdatePresetLeds(current_preset);
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT = 0;
@@ -1040,19 +1044,17 @@ int main(void)
     }
 #endif
 
-    hw.adc.Start();
     hw.StartAudio(AudioCallback);
     LOG("Audio engine started");
 
-    led_status.Write(true); // start active
-
-    float last_bass = 999.0f, last_mid = 999.0f, last_treble = 999.0f;
-    float last_ng = -1.0f; // tracks NOISE_GATE_THRESHOLD knob while gate is on
+    float last_tone = -1.0f;
+    float bass = 0.0f, treble = 0.0f; // mid stays flat
+    float last_gate = -1.0f;
 #ifdef LOGGING
     uint32_t last_print = System::GetNow();
 #endif
 
-    // Status LED clip-blink state.
+    // LED clip-blink state.
     static constexpr uint32_t kClipHoldMs       = 300;
     static constexpr uint32_t kClipBlinkHalfMs  = 100;
     uint32_t clip_hold_until = 0;
@@ -1065,13 +1067,9 @@ int main(void)
         {
             for(int i = 0; i < 2; i++)
             {
-                led_status.Write(true);
-                for(int p = 0; p < 4; p++)
-                    led_preset[p].Write(true);
+                SetLed(true);
                 System::Delay(150);
-                led_status.Write(false);
-                for(int p = 0; p < 4; p++)
-                    led_preset[p].Write(false);
+                SetLed(false);
                 System::Delay(150);
             }
             System::ResetToBootloader(
@@ -1084,65 +1082,50 @@ int main(void)
             PrintBankDirectory();
         }
 
-        footswitch.Debounce();
-        rotary1.Debounce();
-        rotary2.Debounce();
-        rotary3.Debounce();
-        rotary4.Debounce();
+        // Pots and CV inputs are filtered in the audio callback
+        // (ProcessAllControls).
+        gain   = kMaxInputGain * PotPlusCv(CV_1, CV_5);
+        volume = PotPlusCv(CV_4, CV_8);
 
-        volume = hw.adc.GetFloat(T3kPedal::OUTPUT_VOLUME);
-
-        float knob_gain = hw.adc.GetFloat(T3kPedal::INPUT_GAIN);
-        gain             = knob_gain * 2.0f;
-
-        // Noise gate threshold tracks the knob directly (CCW = -80 dBFS,
-        // CW = -30 dBFS), with the bottom of the knob's travel shutting
-        // the gate off entirely (threshold 0 = level always above it).
+        // Noise gate threshold tracks POT3 + CV7 directly (CCW = -80 dBFS,
+        // CW = -30 dBFS), with the bottom of the range shutting the gate off
+        // entirely (threshold 0 = level always above it).
         static constexpr float kGateOffZone = 0.02f;
-        float knob_gate_threshold = hw.adc.GetFloat(T3kPedal::NOISE_GATE_THRESHOLD);
-        if(knob_gate_threshold != last_ng)
+        float gate_threshold = PotPlusCv(CV_3, CV_7);
+        if(gate_threshold != last_gate)
         {
-            gate.threshold = (knob_gate_threshold <= kGateOffZone)
-                                  ? 0.0f
-                                  : powf(10.0f,
-                                         (-80.0f + knob_gate_threshold * 50.0f) / 10.0f);
-            last_ng = knob_gate_threshold;
+            gate.threshold = (gate_threshold <= kGateOffZone)
+                                 ? 0.0f
+                                 : powf(10.0f, (-80.0f + gate_threshold * 50.0f) / 10.0f);
+            last_gate = gate_threshold;
         }
 
-        // Ranges match the NAM plugin ToneStack: bass ±20 dB, mid ±15 dB, treble ±10 dB.
-        float bass   = (hw.adc.GetFloat(T3kPedal::BASS) - 0.5f) * 40.0f;
-        float mid    = (hw.adc.GetFloat(T3kPedal::MID) - 0.5f) * 30.0f;
-        float treble = (hw.adc.GetFloat(T3kPedal::TREBLE) - 0.5f) * 20.0f;
-        if(bass != last_bass)
+        // TONE: tilt the bass and treble shelves in opposite directions,
+        // flat at the center of the range.
+        float tone = PotPlusCv(CV_2, CV_6);
+        if(tone != last_tone)
         {
+            const float tilt = (tone - 0.5f) * 2.0f; // -1 dark .. +1 bright
+            bass             = -tilt * kToneBassDb;
+            treble           = tilt * kToneTrebleDb;
             eq.SetBass(bass);
-            last_bass = bass;
-        }
-        if(mid != last_mid)
-        {
-            eq.SetMid(mid);
-            last_mid = mid;
-        }
-        if(treble != last_treble)
-        {
             eq.SetTreble(treble);
-            last_treble = treble;
+            last_tone = tone;
         }
 
-        if(footswitch.FallingEdge())
-            ToggleBypass();
-
-        // Rotary preset select: switch only on an unambiguous single-position
-        // reading that differs from the current preset, and only if that
-        // position actually exists in the bank.
-        int rotary_preset = ReadRotaryPreset();
-        if(rotary_preset >= 0 && rotary_preset != current_preset
-           && (uint32_t)rotary_preset < GetBankNumPresets())
-            SwitchToPreset(rotary_preset);
+        // B7: next preset, cycling through the bank's first four; with a
+        // one-preset bank there is nothing to switch to.
+        if(next_preset_requested)
+        {
+            next_preset_requested = false;
+            int next              = NextPreset();
+            if(next >= 0 && next != current_preset)
+                SwitchToPreset(next);
+        }
 
         uint32_t now = System::GetNow();
 
-        // Status LED: blink while clipping, otherwise reflect bypass state.
+        // LED: blink while clipping, otherwise lit while a preset is loaded.
         if(clip_detected)
         {
             clip_detected    = false;
@@ -1154,23 +1137,17 @@ int main(void)
             {
                 status_blink_on   = !status_blink_on;
                 next_blink_toggle = now;
-                led_status.Write(status_blink_on);
+                SetLed(status_blink_on);
             }
         }
         else
         {
-            led_status.Write(effect_active);
+            SetLed(model_loaded);
         }
 
 #ifdef LOGGING
         if(now - last_print >= 1000)
         {
-            // knob_gain/knob_gate_threshold already read above; re-read
-            // the others for the log snapshot
-            float knob_volume = hw.adc.GetFloat(T3kPedal::OUTPUT_VOLUME);
-            float knob_bass   = hw.adc.GetFloat(T3kPedal::BASS);
-            float knob_mid    = hw.adc.GetFloat(T3kPedal::MID);
-            float knob_treble = hw.adc.GetFloat(T3kPedal::TREBLE);
             LOG("cb=%lu  cycles=%lu (%.1f%%)  max=%lu (%.1f%%)  overruns=%lu  %s  preset=%d",
                 (unsigned long)cb_count,
                 (unsigned long)cb_cycles,
@@ -1178,30 +1155,15 @@ int main(void)
                 (unsigned long)cb_max_cycles,
                 100.0f * (float)cb_max_cycles / kBlockBudgetCycles,
                 (unsigned long)cb_overruns,
-                effect_active ? "ACTIVE" : "BYPASS",
+                model_loaded ? "ACTIVE" : "NO PRESET",
                 current_preset + 1);
-            LOG("  knobs gain=%.3f vol=%.3f bass=%.3f mid=%.3f treble=%.3f gate=%.3f",
-                knob_gain,
-                knob_volume,
-                knob_bass,
-                knob_mid,
-                knob_treble,
-                knob_gate_threshold);
-            LOG("  ftsw=%d  rot1=%d rot2=%d rot3=%d rot4=%d",
-                footswitch.Pressed() ? 1 : 0,
-                rotary1.Pressed() ? 1 : 0,
-                rotary2.Pressed() ? 1 : 0,
-                rotary3.Pressed() ? 1 : 0,
-                rotary4.Pressed() ? 1 : 0);
-            // GPIO::Read() returns the pin's *input data register*, i.e. the
-            // actual voltage on the pin even in output mode. A pin commanded
-            // high that reads back 0 is being pulled down externally.
-            LOG("  led pins (readback): status=%d p1=%d p2=%d p3=%d p4=%d",
-                led_status.Read() ? 1 : 0,
-                led_preset[0].Read() ? 1 : 0,
-                led_preset[1].Read() ? 1 : 0,
-                led_preset[2].Read() ? 1 : 0,
-                led_preset[3].Read() ? 1 : 0);
+            if(!model_loaded)
+                LOG("  preset: %s", preset_status);
+            LOG("  controls input=%.3f tone=%.3f gate=%.3f output=%.3f",
+                gain,
+                tone,
+                gate_threshold,
+                volume);
             if(g_ir_loaded)
             {
                 // Per 16-sample engine block; x3 per audio callback.
@@ -1216,7 +1178,7 @@ int main(void)
                 gain,
                 volume,
                 bass,
-                mid,
+                0.0f,
                 treble);
             last_print = now;
         }
