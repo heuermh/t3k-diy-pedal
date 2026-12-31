@@ -46,11 +46,15 @@
 //                mid stays flat
 //   POT3 + CV7 = noise gate threshold, -80 to -30 dBFS, fully CCW = off
 //   POT4 + CV8 = OUTPUT volume
-//   B7         = next preset, cycling through the bank's first four
-//   LED        = lit while a preset is loaded, blinks while clipping
+//   B7         = next preset, cycling through the installed presets among
+//                the bank's first four
+//   B8         = bypass while pressed (b8.Pressed()), as the T3K Pedal's
+//                footswitch: the dry input at the OUTPUT volume
+//   LED        = lit while active (a preset loaded, not bypassed), blinks
+//                while clipping
 //
 //   Mono: the left input feeds the chain, and both outputs carry the result.
-//   Always fully wet: no bypass. B8 and the gate inputs are unused.
+//   The gate inputs are unused.
 //
 
 #include "daisy_patch_sm.h"
@@ -161,8 +165,10 @@ static_assert(sizeof(PresetEntry) == 64, "PresetEntry must be 64 bytes");
 // of the audio callback, filters the pots and CV inputs.
 static DaisyPatchSM hw;
 
-// B7, momentary button: next preset. Debounced in the audio callback.
+// B7, momentary button: next preset. B8, toggle switch: bypass. Both are
+// debounced in the audio callback.
 static Switch b7;
+static Switch b8;
 
 // The USB receive callback is global in libDaisy: any UsbHandle registers it.
 static UsbHandle usb;
@@ -174,8 +180,8 @@ static constexpr float kMaxInputGain = 2.0f;
 static constexpr float kToneBassDb   = 12.0f;
 static constexpr float kToneTrebleDb = 12.0f;
 
-// B7 cycles through the bank's first four presets, as the T3K Pedal's
-// four-position rotary switch.
+// B7 cycles through the installed presets among the bank's first four, as the
+// T3K Pedal's four-position rotary switch.
 static constexpr uint32_t kMaxPresets = 4;
 
 // Currently loaded preset, 0 to 3, selected by B7.
@@ -217,8 +223,9 @@ static void OnUsbReceive(uint8_t* buf, uint32_t* len)
     }
 }
 
-static volatile float gain   = 1.0f;
-static volatile float volume = 1.0f;
+static volatile float gain          = 1.0f;
+static volatile float volume        = 1.0f;
+static volatile bool  effect_active = true; // false while B8 bypasses
 
 // A2-Lite engine memory for the two NAM blocks, placed as the engine's README
 // recommends: captures and instances (head buffer, scratch, layer
@@ -710,16 +717,47 @@ static uint32_t GetBankNumPresets()
     return bank->num_presets;
 }
 
-// The preset after the current one, cycling through the bank's first four;
-// -1 if the bank has no presets.
-static int NextPreset()
+// Presets B7 can select: the bank's first four.
+static uint32_t SelectablePresets()
 {
     uint32_t n = GetBankNumPresets();
-    if(n > kMaxPresets)
-        n = kMaxPresets;
-    if(n == 0)
-        return -1;
-    return (int)(((uint32_t)current_preset + 1) % n);
+    return n > kMaxPresets ? kMaxPresets : n;
+}
+
+// True if preset idx is in the bank and has a model assigned: the companion
+// app writes four entries and marks unassigned ones with a zero-size block 1.
+static bool PresetInstalled(uint32_t idx)
+{
+    if(idx >= GetBankNumPresets())
+        return false;
+    const PresetEntry* entries = reinterpret_cast<const PresetEntry*>(
+        MODEL_BANK_ADDR + sizeof(ModelBankHeader));
+    return entries[idx].nam_size != 0;
+}
+
+// The first installed preset; 0 if there is none, so the load reports why.
+static int FirstInstalledPreset()
+{
+    const uint32_t n = SelectablePresets();
+    for(uint32_t idx = 0; idx < n; idx++)
+        if(PresetInstalled(idx))
+            return (int)idx;
+    return 0;
+}
+
+// The next installed preset after the current one, cycling through the
+// bank's first four; the current preset if it is the only one installed, -1
+// if none is.
+static int NextPreset()
+{
+    const uint32_t n = SelectablePresets();
+    for(uint32_t step = 1; step <= n; step++)
+    {
+        const uint32_t idx = ((uint32_t)current_preset + step) % n;
+        if(PresetInstalled(idx))
+            return (int)idx;
+    }
+    return -1;
 }
 
 static inline float Clamp01(float x)
@@ -890,9 +928,10 @@ static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
     b7.Debounce();
     if(b7.RisingEdge())
         next_preset_requested = true;
+    b8.Debounce();
+    effect_active = !b8.Pressed();
 
-    // always fully wet once a preset is loaded: there is no bypass
-    if(model_loaded)
+    if(model_loaded && effect_active)
     {
         for(size_t i = 0; i < num_frames; i++)
         {
@@ -1004,8 +1043,11 @@ int main(void)
     // B7, momentary button, next preset
     b7.Init(DaisyPatchSM::B7);
 
-    // Boot on preset 1; B7 steps through the others.
-    current_preset = 0;
+    // B8, toggle switch, bypass
+    b8.Init(DaisyPatchSM::B8);
+
+    // Boot on the first installed preset; B7 steps through the others.
+    current_preset = FirstInstalledPreset();
     LOG("Loading preset from bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
     model_loaded = LoadPreset((uint32_t)current_preset);
     LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
@@ -1113,8 +1155,8 @@ int main(void)
             last_tone = tone;
         }
 
-        // B7: next preset, cycling through the bank's first four; with a
-        // one-preset bank there is nothing to switch to.
+        // B7: next installed preset, cycling through the bank's first four;
+        // with one installed preset there is nothing to switch to.
         if(next_preset_requested)
         {
             next_preset_requested = false;
@@ -1125,7 +1167,8 @@ int main(void)
 
         uint32_t now = System::GetNow();
 
-        // LED: blink while clipping, otherwise lit while a preset is loaded.
+        // LED: blink while clipping, otherwise lit while active: a preset
+        // loaded and not bypassed.
         if(clip_detected)
         {
             clip_detected    = false;
@@ -1142,7 +1185,7 @@ int main(void)
         }
         else
         {
-            SetLed(model_loaded);
+            SetLed(model_loaded && effect_active);
         }
 
 #ifdef LOGGING
@@ -1155,7 +1198,7 @@ int main(void)
                 (unsigned long)cb_max_cycles,
                 100.0f * (float)cb_max_cycles / kBlockBudgetCycles,
                 (unsigned long)cb_overruns,
-                model_loaded ? "ACTIVE" : "NO PRESET",
+                !model_loaded ? "NO PRESET" : effect_active ? "ACTIVE" : "BYPASS",
                 current_preset + 1);
             if(!model_loaded)
                 LOG("  preset: %s", preset_status);
